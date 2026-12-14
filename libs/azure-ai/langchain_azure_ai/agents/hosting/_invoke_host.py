@@ -759,7 +759,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         ] = None
         self._active_runs: dict[str, TaskRun[dict[str, Any]]] = {}
         self._closed_streams: weakref.WeakSet[EventStream] = weakref.WeakSet()
-        self._run_cleanup_tasks: set[asyncio.Task[None]] = set()
+        self._run_cleanup_tasks: set[asyncio.Task[bool]] = set()
         self._cancel_requests: dict[str, asyncio.Event] = {}
         self._invocation_state_store: Optional[InvocationStateStore] = None
 
@@ -1279,6 +1279,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                 event_stream,
                 invocation_id,
                 session_id,
+                _,
             ) = await self._start_task_invocation(
                 request,
                 message,
@@ -1345,7 +1346,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         previous_invocation_id: Optional[str],
     ) -> Response:
         try:
-            task_run, event_stream, _, _ = await self._start_task_invocation(
+            (
+                task_run,
+                event_stream,
+                _,
+                _,
+                run_observer,
+            ) = await self._start_task_invocation(
                 request,
                 message,
                 stream=stream,
@@ -1396,7 +1403,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
 
         if stream:
             return StreamingResponse(
-                self._stream_task_events(event_stream, task_run=task_run),
+                self._stream_task_events(event_stream, run_observer=run_observer),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -1435,7 +1442,13 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         *,
         stream: bool,
         previous_invocation_id: Optional[str],
-    ) -> tuple[TaskRun[dict[str, Any]], EventStream, str, str]:
+    ) -> tuple[
+        TaskRun[dict[str, Any]],
+        EventStream,
+        str,
+        str,
+        asyncio.Task[bool],
+    ]:
         if self._invocation_task is None:
             raise RuntimeError("Task-backed invocation hosting is not configured.")
 
@@ -1474,7 +1487,7 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         )
         self._run_cleanup_tasks.add(cleanup_task)
         cleanup_task.add_done_callback(self._run_cleanup_tasks.discard)
-        return task_run, event_stream, invocation_id, session_id
+        return task_run, event_stream, invocation_id, session_id, cleanup_task
 
     def _mark_stream_closed(self, event_stream: EventStream) -> None:
         try:
@@ -1607,14 +1620,18 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         invocation_id: str,
         task_run: TaskRun[dict[str, Any]],
-    ) -> None:
+    ) -> bool:
+        was_cancelled = False
         try:
             await task_run.result()
+        except TaskCancelled:
+            was_cancelled = True
         except (Exception, asyncio.CancelledError):
             pass
         finally:
             if self._active_runs.get(invocation_id) is task_run:
                 self._active_runs.pop(invocation_id, None)
+        return was_cancelled
 
     def _register_invocation_task(
         self,
@@ -2504,19 +2521,16 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
         self,
         event_stream: EventStream,
         *,
-        task_run: Optional[TaskRun[dict[str, Any]]] = None,
+        run_observer: Optional[asyncio.Task[bool]] = None,
     ) -> AsyncIterator[bytes]:
         subscriber: Optional[AsyncIterator[Any]] = None
-        run_waiter: Optional[asyncio.Task[dict[str, Any]]] = (
-            asyncio.create_task(task_run.result()) if task_run is not None else None
-        )
         run_exited = False
         fallback_error: tuple[str, str] = ("internal_error", _INTERNAL_ERROR_MESSAGE)
         terminal_sent = False
         try:
             subscriber = event_stream.subscribe()
             while True:
-                if run_waiter is None and not run_exited:
+                if run_observer is None and not run_exited:
                     try:
                         event = await anext(subscriber)
                     except StopAsyncIteration:
@@ -2525,23 +2539,23 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
                     next_event = asyncio.create_task(_next_async_item(subscriber))
                     event_ready = False
                     try:
-                        if run_waiter is not None:
+                        if run_observer is not None:
                             done, _ = await asyncio.wait(
-                                {next_event, run_waiter},
+                                {next_event, run_observer},
                                 return_when=asyncio.FIRST_COMPLETED,
                             )
                             if next_event not in done:
                                 run_exited = True
-                                try:
-                                    run_waiter.result()
-                                except TaskCancelled:
+                                if (
+                                    not run_observer.cancelled()
+                                    and run_observer.exception() is None
+                                    and run_observer.result()
+                                ):
                                     fallback_error = (
                                         "cancelled",
                                         "Invocation was cancelled.",
                                     )
-                                except BaseException:
-                                    pass
-                                run_waiter = None
+                                run_observer = None
                                 if self._is_stream_closed(event_stream):
                                     # Replay closed; drain without a deadline.
                                     run_exited = False
@@ -2598,10 +2612,6 @@ class InvocationsHostServer(Generic[GraphInputT, GraphOutputT]):
             yield _encode_sse_event("error", {"code": code, "message": message})
             return
         finally:
-            if run_waiter is not None:
-                if not run_waiter.done():
-                    run_waiter.cancel()
-                await asyncio.gather(run_waiter, return_exceptions=True)
             if subscriber is not None:
                 await _close_async_iterators_safely(
                     subscriber,

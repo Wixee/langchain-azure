@@ -10,11 +10,11 @@ import errno
 import json
 import threading
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -43,6 +43,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 from langgraph.types import Command, Interrupt
 from starlette.requests import Request
+from starlette.responses import StreamingResponse
 from starlette.testclient import TestClient
 
 from langchain_azure_ai._api.base import ExperimentalWarning
@@ -2255,19 +2256,29 @@ async def test_stream_task_events_guards_subscriber_error_and_premature_eof(
 
     server = InvocationsHostServer(make_echo_graph())
     fake_stream = _FakeEventStream()
-    task_run: Any = None
+    run_observer: asyncio.Task[bool] | None = None
     if failure_mode == "deferred_run":
-        task_run = _FakeRun()
+        run_observer = asyncio.create_task(
+            server._remove_active_run_when_done(
+                failure_mode,
+                _FakeRun(),  # type: ignore[arg-type]
+            )
+        )
     elif failure_mode == "slow_closed_replay":
         server._mark_stream_closed(fake_stream)  # type: ignore[arg-type]
-        task_run = _FakeRun()
+        run_observer = asyncio.create_task(
+            server._remove_active_run_when_done(
+                failure_mode,
+                _FakeRun(),  # type: ignore[arg-type]
+            )
+        )
 
     body = b"".join(
         await asyncio.wait_for(
             _collect_chunks(
                 server._stream_task_events(
                     fake_stream,  # type: ignore[arg-type]
-                    task_run=task_run,
+                    run_observer=run_observer,
                 )
             ),
             timeout=5,
@@ -2282,6 +2293,91 @@ async def test_stream_task_events_guards_subscriber_error_and_premature_eof(
         else ("error", {"code": "internal_error", "message": "Internal server error."})
     )
     assert _parse_invocation_sse(body) == [("", {"token": "hi "}), expected_terminal]
+
+
+@pytest.mark.parametrize("scenario", ["disconnect_after_token", "done_before_result"])
+async def test_task_backed_sse_preserves_shared_task_run_result(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    monkeypatch.setenv("AGENTSERVER_STATE_ROOT", str(tmp_path))
+    server = InvocationsHostServer(
+        make_checkpointed_echo_graph(),
+        options=ResponsesServerOptions(resilient_background=True),
+    )
+    allow_finish = asyncio.Event()
+
+    async def _gated_stream(*_: Any, **__: Any) -> AsyncIterator[tuple[str, Any]]:
+        yield ("messages", (AIMessageChunk(content="hi "), {}))
+        if scenario == "disconnect_after_token":
+            await allow_finish.wait()
+        yield ("values", {"messages": [AIMessage(content="hi done")]})
+
+    monkeypatch.setattr(server.graph, "astream", _gated_stream)
+
+    if scenario == "done_before_result":
+        original_complete = server._complete_task_invocation
+
+        async def _hold_after_complete(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            result = await original_complete(*args, **kwargs)
+            await allow_finish.wait()
+            return result
+
+        monkeypatch.setattr(server, "_complete_task_invocation", _hold_after_complete)
+
+    invocation_id = f"sse-shared-result-{scenario}-{uuid.uuid4()}"
+    request = Request(
+        {"type": "http", "method": "POST", "path": "/invocations", "headers": []}
+    )
+    request.state.invocation_id = invocation_id
+    request.state.session_id = f"sse-shared-result-session-{scenario}"
+
+    second_observer: asyncio.Task[dict[str, Any]] | None = None
+    try:
+        async with server.app.router.lifespan_context(server.app):
+            try:
+                response = await server._start_task_backed_invocation(
+                    request,
+                    "hello",
+                    stream=True,
+                    previous_invocation_id=None,
+                )
+                assert isinstance(response, StreamingResponse)
+                second_observer = asyncio.create_task(
+                    server._active_runs[invocation_id].result()
+                )
+                body_iterator = cast(
+                    AsyncGenerator[bytes, None], response.body_iterator
+                )
+                if scenario == "disconnect_after_token":
+                    first_chunk = await asyncio.wait_for(
+                        anext(body_iterator), timeout=5
+                    )
+                    assert _parse_invocation_sse(first_chunk.decode("utf-8")) == [
+                        ("", {"token": "hi "})
+                    ]
+                    await asyncio.wait_for(body_iterator.aclose(), timeout=5)
+                else:
+                    chunks = await asyncio.wait_for(
+                        _collect_chunks(body_iterator), timeout=5
+                    )
+                    assert _parse_invocation_sse(b"".join(chunks).decode("utf-8")) == [
+                        ("", {"token": "hi "}),
+                        ("done", {}),
+                    ]
+
+                allow_finish.set()
+                result = await asyncio.wait_for(second_observer, timeout=5)
+                assert result["status"] == "completed"
+                assert result["response"] == "hi done"
+            finally:
+                allow_finish.set()
+    finally:
+        if second_observer is not None and not second_observer.done():
+            second_observer.cancel()
+            await asyncio.gather(second_observer, return_exceptions=True)
+        await streams.delete(invocation_id)
 
 
 def test_task_backed_http_streaming_mid_stream_error_emits_single_sanitized_error(
